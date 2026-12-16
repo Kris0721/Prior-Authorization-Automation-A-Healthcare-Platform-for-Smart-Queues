@@ -187,12 +187,15 @@ function clearRefreshCookie(req: Request, res: Response): void {
   res.setHeader('Set-Cookie', parts.join('; '));
 }
 
+function isAdminBootstrapAllowed(): boolean {
+  if (process.env.ALLOW_ADMIN_BOOTSTRAP === '1') return true;
+  return process.env.NODE_ENV !== 'production';
+}
+
 function getClientIp(req: Request): string {
-  const forwarded = req.headers['x-forwarded-for'];
-  if (typeof forwarded === 'string' && forwarded.length > 0) {
-    return forwarded.split(',')[0].trim();
-  }
-  return req.ip || 'unknown';
+  // req.ip honours the 'trust proxy' setting. Never read X-Forwarded-For directly:
+  // the client controls it.
+  return req.ip || req.socket.remoteAddress || 'unknown';
 }
 
 function getAllowedOrigins(): string[] {
@@ -220,15 +223,20 @@ function verifySameOriginOrAllowlisted(req: Request): boolean {
 
 // Simple in-memory sliding window rate limiter for auth endpoints
 const rateWindows = new Map<string, number[]>();
-function rateLimit(maxRequests: number, windowMs: number) {
+const DUMMY_PASSWORD_HASH = bcrypt.hashSync('not-a-real-password-timing-only', 12);
+const REFRESH_REUSE_GRACE_MS = 10_000;
+
+function rateLimit(maxRequests: number, windowMs: number, keyOf?: (req: Request) => string | null) {
   return (req: Request, res: Response, next: NextFunction) => {
-    const key = `${req.path}:${getClientIp(req)}`;
+    const id = keyOf ? keyOf(req) : getClientIp(req);
+    if (!id) return next();
+    const key = `${req.path}:${id}`;
     const now = Date.now();
     const entries = (rateWindows.get(key) || []).filter(ts => now - ts < windowMs);
     if (entries.length >= maxRequests) {
       return res.status(429).json({
         error: 'Too Many Requests',
-        message: 'Too many authentication attempts. Please wait a minute and try again.'
+        message: 'Too many attempts. Please wait a few minutes and try again.'
       });
     }
     entries.push(now);
@@ -236,6 +244,20 @@ function rateLimit(maxRequests: number, windowMs: number) {
     next();
   };
 }
+
+// Limits attempts per target account, independent of IP, so rotating IPs doesn't help.
+function accountKey(req: Request): string | null {
+  const email = String((req.body as any)?.email || '').trim().toLowerCase();
+  return email ? `acct:${email.slice(0, 254)}` : null;
+}
+
+// Drop idle limiter entries so the map can't grow without bound.
+setInterval(() => {
+  const cutoff = Date.now() - 60 * 60 * 1000;
+  for (const [key, stamps] of rateWindows) {
+    if (stamps.length === 0 || stamps[stamps.length - 1] < cutoff) rateWindows.delete(key);
+  }
+}, 5 * 60 * 1000).unref();
 
 async function resolveUserPermissions(db: DbAdapter, userId: string, primaryRole: string): Promise<string[]> {
   const rows = await db.queryAll<{ permission_name: string }>(
@@ -371,9 +393,14 @@ async function writeAuditLog(
 
 async function getFrontendBaseUrl(req: Request): Promise<string> {
   if (process.env.APP_BASE_URL) return process.env.APP_BASE_URL.replace(/\/$/, '');
-  const proto = isHttpsRequest(req) ? 'https' : 'http';
-  const host = (req.headers['x-forwarded-host'] || req.headers.host || `localhost:${PORT}`).toString().split(',')[0].trim();
-  return `${proto}://${host}`;
+  if (process.env.NODE_ENV === 'production') {
+    throw new Error('APP_BASE_URL must be set in production');
+  }
+  // Dev fallback: only ever build links for localhost. Host / X-Forwarded-Host are
+  // attacker-controlled and must not end up in emailed reset or verification links.
+  const host = (req.headers.host || '').toString();
+  const isLocal = /^(localhost|127\.0\.0\.1|\[::1\])(:\d{1,5})?$/.test(host);
+  return `http://${isLocal ? host : `localhost:${PORT}`}`;
 }
 
 export async function createApp(options?: {
@@ -384,7 +411,37 @@ export async function createApp(options?: {
   const db = options?.db ?? (await createDatabase());
   const verifyIdTokenFn = options?.verifyGoogleToken ?? verifyGoogleIdToken;
   const app = express();
-  app.set('trust proxy', 1);
+
+  // Express 4 doesn't catch rejected promises from async handlers, so one DB error
+  // used to crash the whole process. Wrap every route handler so errors go to the
+  // error middleware at the bottom of createApp instead.
+  for (const method of ['get', 'post', 'put', 'patch', 'delete'] as const) {
+    const original = (app as any)[method].bind(app);
+    (app as any)[method] = (...args: any[]) => {
+      // app.get('setting-name') is Express's settings getter, not a route
+      if (method === 'get' && args.length === 1 && typeof args[0] === 'string') {
+        return original(...args);
+      }
+      const wrapped = args.map((arg) =>
+        typeof arg === 'function'
+          ? (req: any, res: any, next: any) => {
+              try {
+                const out = arg(req, res, next);
+                if (out && typeof out.catch === 'function') out.catch(next);
+              } catch (err) {
+                next(err);
+              }
+            }
+          : arg
+      );
+      return original(...wrapped);
+    };
+  }
+
+  // Number of reverse proxies in front of this server (0 = none). Set TRUST_PROXY=1 behind
+  // one proxy (Render, Railway, nginx...). A wrong value lets clients spoof their IP.
+  const trustProxyHops = Number.parseInt(process.env.TRUST_PROXY || '0', 10);
+  app.set('trust proxy', Number.isFinite(trustProxyHops) && trustProxyHops > 0 ? trustProxyHops : false);
   app.use(express.json({ limit: '1mb' }));
 
   // CORS handling
@@ -463,7 +520,7 @@ export async function createApp(options?: {
       const row = await db.queryOne<{ cnt: number }>(
         "SELECT COUNT(*) AS cnt FROM users WHERE role = 'ADMIN' AND status = 'ACTIVE' AND deleted_at IS NULL"
       );
-      return res.json({ needsAdminSetup: !row || Number(row.cnt) === 0 });
+      return res.json({ needsAdminSetup:  isAdminBootstrapAllowed() && (!row || Number(row.cnt) === 0) });
     } catch (error: any) {
       console.error('Bootstrap status check failed:', error);
       return res.status(500).json({ error: 'Internal Server Error', message: 'Unable to verify administrator setup status.' });
@@ -472,6 +529,12 @@ export async function createApp(options?: {
 
   app.post('/api/auth/bootstrap-admin', rateLimit(10, 60_000), async (req, res) => {
     try {
+      if (!isAdminBootstrapAllowed()) {
+        return res.status(403).json({
+          error: 'Forbidden',
+          message: 'Initial administrator setup is disabled on this server.'
+        });
+      }
       const activeAdmins = await db.queryOne<{ cnt: number }>(
         "SELECT COUNT(*) AS cnt FROM users WHERE role = 'ADMIN' AND status = 'ACTIVE' AND deleted_at IS NULL"
       );
@@ -578,165 +641,99 @@ export async function createApp(options?: {
   }
 
   // Patient self-registration ONLY (never assigns ADMIN/DOCTOR/STAFF/REVIEWER; never auto-logs in)
-  app.post('/api/auth/register', rateLimit(15, 60_000), async (req, res) => {
+  app.post('/api/auth/refresh', async (req, res) => {
     try {
-      const {
-        firstName,
-        lastName,
-        fullName,
-        email,
-        phoneNumber,
-        countryCode,
-        password,
-        confirmPassword,
-        termsAccepted,
-        dateOfBirth,
-        insuranceProvider,
-        insurancePolicyNumber
-      } = req.body || {};
-
-      let resolvedFirst = (firstName || '').trim();
-      let resolvedLast = (lastName || '').trim();
-      if ((!resolvedFirst || !resolvedLast) && typeof fullName === 'string' && fullName.trim()) {
-        const parts = fullName.trim().split(/\s+/);
-        resolvedFirst = resolvedFirst || parts[0];
-        resolvedLast = resolvedLast || parts.slice(1).join(' ') || 'Patient';
+      if (!verifySameOriginOrAllowlisted(req) || req.headers['x-requested-with'] !== 'XMLHttpRequest') {
+        return res.status(403).json({ error: 'Forbidden', message: 'Invalid refresh request origin.' });
       }
 
-      if (!resolvedFirst || !resolvedLast || !email || !phoneNumber || !password || !confirmPassword) {
-        return res.status(400).json({
-          error: 'Bad Request',
-          message: 'Full name, email, mobile number, password, and confirmation are required.'
-        });
+      const cookies = parseCookies(req.headers.cookie);
+      const rawRefresh = cookies[REFRESH_COOKIE_NAME];
+      if (!rawRefresh) {
+        return res.status(401).json({ error: 'Unauthorized', message: 'No active session.' });
       }
 
-      if (termsAccepted !== true) {
-        return res.status(400).json({
-          error: 'Bad Request',
-          message: 'You must accept the Terms & Conditions and HIPAA Privacy Notice to register.'
-        });
+      const tokenHash = sha256Hex(rawRefresh);
+      const tokenRow = await db.queryOne('SELECT * FROM refresh_tokens WHERE token_hash = ?', [tokenHash]);
+
+      if (!tokenRow) {
+        clearRefreshCookie(req, res);
+        return res.status(401).json({ error: 'Unauthorized', message: 'Session expired or revoked.' });
       }
 
-      const normalizedEmail = String(email).trim().toLowerCase();
-      if (!isValidEmail(normalizedEmail)) {
-        return res.status(400).json({ error: 'Bad Request', message: 'Please provide a valid email address.' });
-      }
-
-      const normalizedPhone = normalizePhoneE164(String(phoneNumber), countryCode ? String(countryCode) : '+91');
-      if (!normalizedPhone) {
-        return res.status(400).json({ error: 'Bad Request', message: 'Please provide a valid mobile number with country code.' });
-      }
-
-      if (password !== confirmPassword) {
-        return res.status(400).json({ error: 'Bad Request', message: 'Passwords do not match.' });
-      }
-
-      if (!isStrongPassword(password)) {
-        return res.status(400).json({
-          error: 'Bad Request',
-          message: 'Password must be at least 8 characters and include uppercase, lowercase, number, and special character.'
-        });
-      }
-
-      const existingEmail = await db.queryOne('SELECT id FROM users WHERE LOWER(email) = ?', [normalizedEmail]);
-      if (existingEmail) {
-        return res.status(409).json({
-          error: 'Conflict',
-          message: 'An account with this email address already exists.'
-        });
-      }
-
-      const existingPhone = await db.queryOne('SELECT id FROM users WHERE phone_number = ? AND deleted_at IS NULL', [normalizedPhone]);
-      if (existingPhone) {
-        return res.status(409).json({
-          error: 'Conflict',
-          message: 'An account with this mobile number is already registered.'
-        });
-      }
-
-      if (insurancePolicyNumber && String(insurancePolicyNumber).trim()) {
-        const existingPolicy = await db.queryOne(
-          'SELECT id FROM users WHERE UPPER(insurance_policy_number) = ? AND deleted_at IS NULL',
-          [String(insurancePolicyNumber).trim().toUpperCase()]
-        );
-        if (existingPolicy) {
-          return res.status(409).json({
-            error: 'Conflict',
-            message: 'An account with this insurance policy number is already registered.'
-          });
+      if (tokenRow.revoked_at) {
+        // A token that was already rotated is being presented again.
+        if (tokenRow.replaced_by_token_hash) {
+          const revokedAgo = Date.now() - new Date(tokenRow.revoked_at).getTime();
+          if (revokedAgo > REFRESH_REUSE_GRACE_MS) {
+            // Reuse outside the grace window: assume the token was stolen and end every session.
+            await revokeAllUserRefreshTokens(db, tokenRow.user_id);
+            await writeAuditLog(db, {
+              targetUserId: tokenRow.user_id,
+              action: 'REFRESH_TOKEN_REUSE_DETECTED',
+              entityType: 'USER',
+              entityId: tokenRow.user_id,
+              details: 'A rotated refresh token was reused; all sessions were revoked',
+              ipAddress: getClientIp(req)
+            });
+            clearRefreshCookie(req, res);
+          }
+          // Inside the grace window this is almost certainly two tabs refreshing at once:
+          // reject without clearing the cookie the other tab just received.
+          return res.status(401).json({ error: 'Unauthorized', message: 'Session expired or revoked.' });
         }
+        clearRefreshCookie(req, res);
+        return res.status(401).json({ error: 'Unauthorized', message: 'Session expired or revoked.' });
       }
 
-      const now = new Date().toISOString();
-      const userId = crypto.randomUUID();
-      const passwordHash = await bcrypt.hash(password, 12);
-      const mrn = `MRN-${crypto.randomInt(10000, 99999)}`;
-      const username = `pat_${resolvedFirst.toLowerCase().replace(/[^a-z0-9]/g, '')}_${userId.slice(0, 6)}`;
+      if (new Date(tokenRow.expires_at).getTime() < Date.now()) {
+        clearRefreshCookie(req, res);
+        return res.status(401).json({ error: 'Unauthorized', message: 'Session expired or revoked.' });
+      }
 
+      const userRow = await db.queryOne('SELECT * FROM users WHERE id = ? AND deleted_at IS NULL', [tokenRow.user_id]);
+      if (!userRow || userRow.status !== 'ACTIVE' || !userRow.is_active) {
+        clearRefreshCookie(req, res);
+        return res.status(403).json({ error: 'Forbidden', message: 'Account is not active.' });
+      }
+
+      // Claim the token atomically: only one concurrent request can flip revoked_at from NULL.
+      const claimId = `claim:${crypto.randomUUID()}`;
       await db.execute(
-        `INSERT INTO users (
-          id, username, email, password_hash, first_name, last_name, role, status,
-          phone_number, date_of_birth, insurance_provider, insurance_policy_number, mrn,
-          email_verified, email_verified_at, phone_verified, phone_verified_at,
-          must_change_password, token_version, is_active, terms_accepted_at, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, 'PATIENT', 'ACTIVE', ?, ?, ?, ?, ?, ?, NULL, ?, NULL, 0, 1, 1, ?, ?, ?)`,
-        [
-          userId,
-          username,
-          normalizedEmail,
-          passwordHash,
-          resolvedFirst,
-          resolvedLast,
-          normalizedPhone,
-          dateOfBirth || null,
-          insuranceProvider ? String(insuranceProvider).trim() : null,
-          insurancePolicyNumber ? String(insurancePolicyNumber).trim() : null,
-          mrn,
-          toDbBool(db, false),
-          toDbBool(db, false),
-          now,
-          now,
-          now
-        ]
+        'UPDATE refresh_tokens SET revoked_at = ?, replaced_by_token_hash = ? WHERE id = ? AND revoked_at IS NULL',
+        [new Date().toISOString(), claimId, tokenRow.id]
       );
-
-      const patientRole = await db.queryOne<{ id: string }>("SELECT id FROM roles WHERE role_name = 'PATIENT'");
-      if (patientRole) {
-        await db.execute(
-          'INSERT INTO user_roles (user_id, role_id, assigned_at) VALUES (?, ?, ?) ON CONFLICT DO NOTHING',
-          [userId, patientRole.id, now]
-        );
+      const claimed = await db.queryOne<{ replaced_by_token_hash: string | null }>(
+        'SELECT replaced_by_token_hash FROM refresh_tokens WHERE id = ?',
+        [tokenRow.id]
+      );
+      if (!claimed || claimed.replaced_by_token_hash !== claimId) {
+        return res.status(401).json({ error: 'Unauthorized', message: 'Session expired or revoked.' });
       }
 
-      let emailDispatched = false;
-      try {
-        emailDispatched = await issueEmailVerificationForUser(req, userId, normalizedEmail, resolvedFirst);
-      } catch (mailErr) {
-        console.warn('Email verification dispatch failed during registration');
-      }
+      const nextRaw = await createRefreshToken(db, userRow.id, req);
+      await db.execute(
+        'UPDATE refresh_tokens SET replaced_by_token_hash = ? WHERE id = ?',
+        [sha256Hex(nextRaw), tokenRow.id]
+      );
+      setRefreshCookie(req, res, nextRaw);
 
-      await writeAuditLog(db, {
-        userId,
-        actorName: `${resolvedFirst} ${resolvedLast}`,
-        actorRole: 'PATIENT',
-        targetUserId: userId,
-        action: 'PATIENT_REGISTERED',
-        entityType: 'USER',
-        entityId: userId,
-        details: 'Patient self-registered; email verification token issued',
-        ipAddress: getClientIp(req)
-      });
+      const user = await hydrateUser(db, userRow);
+      const accessToken = issueAccessToken(user);
+      const redirectUrl = user.mustChangePassword
+        ? '/change-password'
+        : ROLE_ROUTES[user.role] || '/access-denied';
 
-      return res.status(201).json({
+      return res.status(200).json({
         success: true,
-        requiresEmailVerification: true,
-        emailDispatched,
-        message: emailDispatched
-          ? 'Account created successfully. Please check your email and click the verification link before signing in.'
-          : 'Account created successfully. Email verification is required before signing in (SMTP delivery is not yet configured on this server).'
+        token: accessToken,
+        user,
+        role: user.role,
+        mustChangePassword: user.mustChangePassword,
+        redirectUrl
       });
-    } catch (error: any) {
-      return res.status(500).json({ error: 'Internal Server Error', message: 'Unable to complete registration.' });
+    } catch {
+      return res.status(500).json({ error: 'Internal Server Error', message: 'Unable to refresh session.' });
     }
   });
 
@@ -1284,7 +1281,7 @@ export async function createApp(options?: {
     }
   });
 
-  app.post('/api/auth/login', rateLimit(20, 60_000), async (req, res) => {
+  app.post('/api/auth/login', rateLimit(20, 60_000), rateLimit(10, 15 * 60_000, accountKey), async (req, res) => {
     try {
       const { email, password } = req.body || {};
       if (!email || !password) {
@@ -1294,10 +1291,27 @@ export async function createApp(options?: {
       const normalizedEmail = String(email).trim().toLowerCase();
       const row = await db.queryOne('SELECT * FROM users WHERE LOWER(email) = ?', [normalizedEmail]);
 
-      if (!row || row.deleted_at) {
+      // Same response and similar timing whether or not the account exists, so this
+      // endpoint can't be used to discover registered emails.
+      if (!row || row.deleted_at || !row.password_hash) {
+        await bcrypt.compare(String(password), DUMMY_PASSWORD_HASH);
         return res.status(401).json({ error: 'Unauthorized', message: 'Invalid email or password.' });
       }
 
+      const passwordMatches = await bcrypt.compare(String(password), row.password_hash);
+      if (!passwordMatches) {
+        await writeAuditLog(db, {
+          targetUserId: row.id,
+          action: 'LOGIN_FAILED',
+          entityType: 'USER',
+          entityId: row.id,
+          details: 'Invalid password attempt',
+          ipAddress: getClientIp(req)
+        });
+        return res.status(401).json({ error: 'Unauthorized', message: 'Invalid email or password.' });
+      }
+
+      // Account state is only revealed to someone who proved they know the password.
       if (row.status === 'SUSPENDED') {
         return res.status(403).json({
           error: 'Forbidden',
@@ -1312,24 +1326,11 @@ export async function createApp(options?: {
         });
       }
 
-      if (row.status === 'PENDING' || !row.password_hash) {
+      if (row.status === 'PENDING') {
         return res.status(403).json({
           error: 'Forbidden',
           message: 'Account setup is incomplete. Please use your password setup link to activate your account.'
         });
-      }
-
-      const passwordMatches = await bcrypt.compare(String(password), row.password_hash);
-      if (!passwordMatches) {
-        await writeAuditLog(db, {
-          targetUserId: row.id,
-          action: 'LOGIN_FAILED',
-          entityType: 'USER',
-          entityId: row.id,
-          details: 'Invalid password attempt',
-          ipAddress: getClientIp(req)
-        });
-        return res.status(401).json({ error: 'Unauthorized', message: 'Invalid email or password.' });
       }
 
       if (!row.email_verified) {
@@ -1384,57 +1385,6 @@ export async function createApp(options?: {
       });
     } catch {
       return res.status(500).json({ error: 'Internal Server Error', message: 'Authentication service failed.' });
-    }
-  });
-
-  app.post('/api/auth/refresh', async (req, res) => {
-    try {
-      if (!verifySameOriginOrAllowlisted(req) || req.headers['x-requested-with'] !== 'XMLHttpRequest') {
-        return res.status(403).json({ error: 'Forbidden', message: 'Invalid refresh request origin.' });
-      }
-
-      const cookies = parseCookies(req.headers.cookie);
-      const rawRefresh = cookies[REFRESH_COOKIE_NAME];
-      if (!rawRefresh) {
-        return res.status(401).json({ error: 'Unauthorized', message: 'No active session.' });
-      }
-
-      const tokenHash = sha256Hex(rawRefresh);
-      const tokenRow = await db.queryOne('SELECT * FROM refresh_tokens WHERE token_hash = ?', [tokenHash]);
-      if (!tokenRow || tokenRow.revoked_at || new Date(tokenRow.expires_at).getTime() < Date.now()) {
-        clearRefreshCookie(req, res);
-        return res.status(401).json({ error: 'Unauthorized', message: 'Session expired or revoked.' });
-      }
-
-      const userRow = await db.queryOne('SELECT * FROM users WHERE id = ? AND deleted_at IS NULL', [tokenRow.user_id]);
-      if (!userRow || userRow.status !== 'ACTIVE' || !userRow.is_active) {
-        clearRefreshCookie(req, res);
-        return res.status(403).json({ error: 'Forbidden', message: 'Account is not active.' });
-      }
-
-      const nextRaw = await createRefreshToken(db, userRow.id, req);
-      await db.execute(
-        'UPDATE refresh_tokens SET revoked_at = ?, replaced_by_token_hash = ? WHERE id = ?',
-        [new Date().toISOString(), sha256Hex(nextRaw), tokenRow.id]
-      );
-      setRefreshCookie(req, res, nextRaw);
-
-      const user = await hydrateUser(db, userRow);
-      const accessToken = issueAccessToken(user);
-      const redirectUrl = user.mustChangePassword
-        ? '/change-password'
-        : ROLE_ROUTES[user.role] || '/access-denied';
-
-      return res.status(200).json({
-        success: true,
-        token: accessToken,
-        user,
-        role: user.role,
-        mustChangePassword: user.mustChangePassword,
-        redirectUrl
-      });
-    } catch {
-      return res.status(500).json({ error: 'Internal Server Error', message: 'Unable to refresh session.' });
     }
   });
 
@@ -1494,7 +1444,7 @@ export async function createApp(options?: {
     }
   });
 
-  app.post('/api/auth/forgot-password', rateLimit(10, 60_000), async (req, res) => {
+  app.post('/api/auth/forgot-password', rateLimit(10, 60_000), rateLimit(5, 15 * 60_000, accountKey), async (req, res) => {
     try {
       const { email } = req.body || {};
       if (!email || !isValidEmail(String(email).trim())) {
@@ -2558,10 +2508,31 @@ export async function createApp(options?: {
     }
   }
 
+  app.use((err: any, req: any, res: Response, next: NextFunction) => {
+    if (res.headersSent) return next(err);
+    if (err?.type === 'entity.parse.failed') {
+      return res.status(400).json({ error: 'Bad Request', message: 'Malformed JSON body.' });
+    }
+    if (err?.type === 'entity.too.large') {
+      return res.status(413).json({ error: 'Payload Too Large', message: 'Request body is too large.' });
+    }
+    console.error(`Unhandled error on ${req.method} ${req.originalUrl}:`, err);
+    return res.status(500).json({ error: 'Internal Server Error', message: 'Something went wrong.' });
+  });
+
   return { app, db };
 }
 
 async function startServer() {
+  if (process.env.NODE_ENV === 'production' && !process.env.APP_BASE_URL) {
+    console.error('APP_BASE_URL must be set in production (used for emailed links). Refusing to start.');
+    process.exit(1);
+  }
+
+  process.on('unhandledRejection', (reason) => {
+    console.error('Unhandled promise rejection:', reason);
+  });
+
   const { app, db } = await createApp();
   app.listen(PORT, () => {
     console.log(`AuthFlow AI server running on port ${PORT} (${db.kind} persistence)`);
