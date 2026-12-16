@@ -18,7 +18,14 @@ import {
   sendEmailMessage,
   type VerifiedGoogleIdentity
 } from './server/messaging.ts';
-
+import {
+  actorFrom,
+  canAccessRecord,
+  evaluateCreate,
+  evaluateUpdate,
+  AUTHORIZATION_ID_PATTERN,
+  PA_NUMBER_PATTERN
+} from './server/authorizationPolicy.ts';
 dotenv.config();
 
 const __filename = fileURLToPath(import.meta.url);
@@ -2319,52 +2326,119 @@ export async function createApp(options?: {
   });
 
   app.get('/api/authorizations', authenticateToken, async (req: AuthedRequest, res) => {
-    const user = req.authUser!;
-    const rows = await db.queryAll<{
-      id: string;
-      patient_email: string | null;
-      patient_user_id: string | null;
-      data_json: string;
-    }>('SELECT id, patient_email, patient_user_id, data_json FROM authorizations ORDER BY priority_score DESC, updated_at DESC');
+    try {
+      const user = req.authUser!;
+      const actor = actorFrom(user);
 
-    const parsed = rows
-      .filter(r => {
-        if (user.role === 'PATIENT') {
-          const d = JSON.parse(r.data_json);
-          return (
-            r.patient_user_id === user.id ||
-            (r.patient_email && r.patient_email.toLowerCase() === user.email.toLowerCase()) ||
-            (user.mrn && d.patientMrn === user.mrn) ||
-            d.patientName?.toLowerCase() === `${user.firstName} ${user.lastName}`.toLowerCase()
-          );
+      type AuthRow = {
+        id: string;
+        patient_email: string | null;
+        patient_user_id: string | null;
+        doctor_user_id: string | null;
+        data_json: string;
+      };
+      const select = 'SELECT id, patient_email, patient_user_id, doctor_user_id, data_json FROM authorizations';
+      const order = ' ORDER BY priority_score DESC, updated_at DESC';
+
+      const rows =
+        user.role === 'PATIENT'
+          ? await db.queryAll<AuthRow>(
+              `${select} WHERE patient_user_id = ? OR LOWER(patient_email) = ?${order}`,
+              [user.id, user.email.toLowerCase()]
+            )
+          : await db.queryAll<AuthRow>(`${select}${order}`);
+
+      const result: any[] = [];
+      for (const r of rows) {
+        let data: any;
+        try {
+          data = JSON.parse(r.data_json);
+        } catch {
+          console.error(`Skipping authorization ${r.id}: invalid data_json`);
+          continue;
         }
-        return true;
-      })
-      .map(r => JSON.parse(r.data_json));
-
-    return res.json(parsed);
+        if (user.role === 'PATIENT' && !canAccessRecord(actor, r, data)) continue;
+        result.push(data);
+      }
+      return res.json(result);
+    } catch (err) {
+      console.error('GET /api/authorizations failed:', err);
+      return res.status(500).json({ error: 'Internal Server Error', message: 'Could not load authorizations.' });
+    }
   });
 
   app.get('/api/authorizations/:id', authenticateToken, async (req: AuthedRequest, res) => {
-    const user = req.authUser!;
-    const row = await db.queryOne<{ patient_email: string | null; patient_user_id: string | null; data_json: string }>(
-      'SELECT patient_email, patient_user_id, data_json FROM authorizations WHERE id = ?',
-      [req.params.id]
-    );
-    if (!row) {
-      return res.status(404).json({ error: 'Not Found', message: 'Authorization request not found.' });
-    }
-    const data = JSON.parse(row.data_json);
-    if (user.role === 'PATIENT') {
-      const owns =
-        row.patient_user_id === user.id ||
-        (row.patient_email && row.patient_email.toLowerCase() === user.email.toLowerCase()) ||
-        (user.mrn && data.patientMrn === user.mrn);
-      if (!owns) {
+    try {
+      const user = req.authUser!;
+      const actor = actorFrom(user);
+      const row = await db.queryOne<{
+        patient_email: string | null;
+        patient_user_id: string | null;
+        doctor_user_id: string | null;
+        data_json: string;
+      }>(
+        'SELECT patient_email, patient_user_id, doctor_user_id, data_json FROM authorizations WHERE id = ?',
+        [req.params.id]
+      );
+      if (!row) {
+        return res.status(404).json({ error: 'Not Found', message: 'Authorization request not found.' });
+      }
+      const data = JSON.parse(row.data_json);
+      if (user.role === 'PATIENT' && !canAccessRecord(actor, row, data)) {
         return res.status(403).json({ error: 'Forbidden', message: 'Patients can only view their own authorization requests.' });
       }
+      return res.json(data);
+    } catch (err) {
+      console.error('GET /api/authorizations/:id failed:', err);
+      return res.status(500).json({ error: 'Internal Server Error', message: 'Could not load authorization.' });
     }
-    return res.json(data);
+  });
+
+  app.put('/api/admin/authorizations/:id/patient', authenticateToken, requireRole('ADMIN'), async (req: AuthedRequest, res) => {
+    try {
+      const admin = req.authUser!;
+      const email = String(req.body?.patientEmail || '').trim().toLowerCase();
+      if (!email) {
+        return res.status(400).json({ error: 'Bad Request', message: 'patientEmail is required.' });
+      }
+
+      const patient = await db.queryOne<{ id: string }>(
+        "SELECT id FROM users WHERE LOWER(email) = ? AND role = 'PATIENT' AND deleted_at IS NULL",
+        [email]
+      );
+      if (!patient) {
+        return res.status(404).json({ error: 'Not Found', message: 'No active patient account with that email.' });
+      }
+
+      const auth = await db.queryOne<{ id: string; pa_number: string }>(
+        'SELECT id, pa_number FROM authorizations WHERE id = ?',
+        [req.params.id]
+      );
+      if (!auth) {
+        return res.status(404).json({ error: 'Not Found', message: 'Authorization not found.' });
+      }
+
+      await db.execute(
+        'UPDATE authorizations SET patient_user_id = ?, updated_at = ? WHERE id = ?',
+        [patient.id, new Date().toISOString(), auth.id]
+      );
+
+      await writeAuditLog(db, {
+        userId: admin.id,
+        actorName: `${admin.firstName} ${admin.lastName}`,
+        actorRole: admin.role,
+        action: 'AUTHORIZATION_PATIENT_LINKED',
+        entityType: 'AUTHORIZATION',
+        entityId: auth.pa_number,
+        details: `Linked ${auth.pa_number} to patient account ${patient.id}`,
+        ipAddress: getClientIp(req)
+      });
+
+      return res.json({ success: true, id: auth.id, paNumber: auth.pa_number, patientUserId: patient.id });
+    } catch (err) {
+      console.error('PUT /api/admin/authorizations/:id/patient failed:', err);
+      return res.status(500).json({ error: 'Internal Server Error', message: 'Could not link patient.' });
+    }
   });
 
   app.post('/api/authorizations', authenticateToken, requireRole('DOCTOR', 'HOSPITAL_STAFF', 'ADMIN'), async (req: AuthedRequest, res) => {

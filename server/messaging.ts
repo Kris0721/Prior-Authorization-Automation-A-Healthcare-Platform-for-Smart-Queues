@@ -11,7 +11,6 @@ export interface VerifiedGoogleIdentity {
   name: string;
   picture: string | null;
 }
-
 export function getGoogleClientId(): string | null {
   const id = process.env.GOOGLE_CLIENT_ID?.trim() || process.env.VITE_GOOGLE_CLIENT_ID?.trim();
   return id || null;
