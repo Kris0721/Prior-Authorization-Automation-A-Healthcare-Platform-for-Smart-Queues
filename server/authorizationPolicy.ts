@@ -13,6 +13,7 @@ export interface Actor {
   name: string;
   email?: string | null;
   mrn?: string | null;
+  organization?: string | null;
 }
 
 export type PolicyError = { ok: false; status: number; error: string; message: string };
@@ -96,29 +97,70 @@ function isPlainObject(v: any): boolean {
   return v !== null && typeof v === 'object' && !Array.isArray(v);
 }
 
-export function actorFrom(user: { id: string; role: string; firstName: string; lastName: string; email?: string; mrn?: string | null }): Actor {
+export function actorFrom(user: {
+  id: string;
+  role: string;
+  firstName: string;
+  lastName: string;
+  email?: string;
+  mrn?: string | null;
+  organization?: string | null;
+}): Actor {
   return {
     id: user.id,
     role: user.role as Role,
     name: `${user.firstName} ${user.lastName}`.trim(),
     email: user.email,
-    mrn: user.mrn ?? null
+    mrn: user.mrn ?? null,
+    organization: user.organization ?? null
   };
 }
 
-export function canAccessRecord(
-  actor: Actor,
-  row: { patient_user_id: string | null; patient_email: string | null; doctor_user_id: string | null },
-  data: any
-): boolean {
-  if (actor.role === 'PATIENT') {
-    return Boolean(
-      row.patient_user_id === actor.id ||
-      (row.patient_email && actor.email && row.patient_email.toLowerCase() === actor.email.toLowerCase())
-    );
+function normalizeOrg(value: unknown): string {
+  return String(value ?? '').trim().toLowerCase().replace(/\s+/g, ' ');
+}
+
+// A user belongs to an organization only if what the admin typed equals the record's
+// name or id (case and extra spaces ignored). An empty organization matches nothing.
+function orgMatches(userOrg: string | null | undefined, ...candidates: unknown[]): boolean {
+  const org = normalizeOrg(userOrg);
+  if (!org) return false;
+  return candidates.some(c => normalizeOrg(c) === org);
+}
+
+type RecordRow = { patient_user_id: string | null; patient_email: string | null; doctor_user_id: string | null };
+
+function patientOwns(actor: Actor, row: RecordRow): boolean {
+  return Boolean(
+    row.patient_user_id === actor.id ||
+    (row.patient_email && actor.email && row.patient_email.toLowerCase() === actor.email.toLowerCase())
+  );
+}
+
+// Who may modify a record.
+export function canAccessRecord(actor: Actor, row: RecordRow, data: any): boolean {
+  switch (actor.role) {
+    case 'ADMIN':
+      return true;
+    case 'PATIENT':
+      return patientOwns(actor, row);
+    case 'DOCTOR':
+      return row.doctor_user_id === actor.id;
+    case 'HOSPITAL_STAFF':
+      return orgMatches(actor.organization, data?.hospitalName, data?.hospitalId);
+    case 'INSURANCE_REVIEWER':
+      return orgMatches(actor.organization, data?.insuranceProviderName, data?.insuranceProviderId);
+    default:
+      return false;
   }
-  if (actor.role === 'DOCTOR') return row.doctor_user_id === actor.id;
-  return ['HOSPITAL_STAFF', 'INSURANCE_REVIEWER', 'ADMIN'].includes(actor.role);
+}
+
+// Who may read a record: same as above, plus doctors can see their hospital's requests.
+export function canViewRecord(actor: Actor, row: RecordRow, data: any): boolean {
+  if (actor.role === 'DOCTOR') {
+    return row.doctor_user_id === actor.id || orgMatches(actor.organization, data?.hospitalName, data?.hospitalId);
+  }
+  return canAccessRecord(actor, row, data);
 }
 
 export function deriveQueueFields(urgency: string, from: Date) {

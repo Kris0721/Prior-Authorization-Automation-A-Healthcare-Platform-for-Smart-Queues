@@ -18,9 +18,11 @@ import {
   sendEmailMessage,
   type VerifiedGoogleIdentity
 } from './server/messaging.ts';
+
 import {
   actorFrom,
   canAccessRecord,
+  canViewRecord,
   evaluateCreate,
   evaluateUpdate,
   AUTHORIZATION_ID_PATTERN,
@@ -442,6 +444,43 @@ export async function createApp(options?: {
   // one proxy (Render, Railway, nginx...). A wrong value lets clients spoof their IP.
   const trustProxyHops = Number.parseInt(process.env.TRUST_PROXY || '0', 10);
   app.set('trust proxy', Number.isFinite(trustProxyHops) && trustProxyHops > 0 ? trustProxyHops : false);
+
+  app.disable('x-powered-by');
+
+  const isProduction = process.env.NODE_ENV === 'production';
+  const cspHeaderName =
+    process.env.CSP_REPORT_ONLY === '1' ? 'Content-Security-Policy-Report-Only' : 'Content-Security-Policy';
+  const cspValue = [
+    "default-src 'self'",
+    "script-src 'self' https://accounts.google.com",
+    "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com https://accounts.google.com",
+    "font-src 'self' https://fonts.gstatic.com",
+    "img-src 'self' data: blob: https:",
+    "connect-src 'self' https://accounts.google.com",
+    'frame-src https://accounts.google.com',
+    "object-src 'none'",
+    "base-uri 'self'",
+    "form-action 'self'",
+    "frame-ancestors 'none'"
+  ].join('; ');
+
+  app.use((req, res, next) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('X-Frame-Options', 'DENY');
+    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=(), payment=()');
+    if (isProduction) {
+      res.setHeader(cspHeaderName, cspValue);
+      if (isHttpsRequest(req)) {
+        res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
+      }
+    }
+    // API responses contain PHI: keep them out of browser and proxy caches.
+    if (req.path.startsWith('/api')) {
+      res.setHeader('Cache-Control', 'no-store');
+    }
+    next();
+  });
   app.use(express.json({ limit: '1mb' }));
 
   // CORS handling
@@ -2307,9 +2346,19 @@ export async function createApp(options?: {
           console.error(`Skipping authorization ${r.id}: invalid data_json`);
           continue;
         }
-        if (user.role === 'PATIENT' && !canAccessRecord(actor, r, data)) continue;
+                if (!canViewRecord(actor, r, data)) continue;
         result.push(data);
       }
+      await writeAuditLog(db, {
+        userId: user.id,
+        actorName: actor.name,
+        actorRole: user.role,
+        action: 'AUTHORIZATION_LIST_VIEWED',
+        entityType: 'AUTHORIZATION',
+        details: `Loaded ${result.length} authorization record(s)`,
+        ipAddress: getClientIp(req)
+      });
+
       return res.json(result);
     } catch (err) {
       console.error('GET /api/authorizations failed:', err);
@@ -2334,9 +2383,20 @@ export async function createApp(options?: {
         return res.status(404).json({ error: 'Not Found', message: 'Authorization request not found.' });
       }
       const data = JSON.parse(row.data_json);
-      if (user.role === 'PATIENT' && !canAccessRecord(actor, row, data)) {
-        return res.status(403).json({ error: 'Forbidden', message: 'Patients can only view their own authorization requests.' });
+      if (!canViewRecord(actor, row, data)) {
+        return res.status(403).json({ error: 'Forbidden', message: 'You do not have access to this authorization request.' });
       }
+      await writeAuditLog(db, {
+        userId: user.id,
+        actorName: actor.name,
+        actorRole: user.role,
+        action: 'AUTHORIZATION_VIEWED',
+        entityType: 'AUTHORIZATION',
+        entityId: data.paNumber,
+        details: `Viewed ${data.paNumber}`,
+        ipAddress: getClientIp(req)
+      });
+
       return res.json(data);
     } catch (err) {
       console.error('GET /api/authorizations/:id failed:', err);
